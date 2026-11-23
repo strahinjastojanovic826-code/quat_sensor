@@ -7,6 +7,6 @@ license = "AGPL-3.0-only"
 keywords = ["no-std", "embedded", "sensor", "compression", "bitpacking"]
 categories = ["embedded", "no-std", "compression"]
 authors = ["Strale <strahinjastojanovic826@gmail.com>"]
-repository = "https://github.com/your-username/quat_sensor"
+repository = "https://github.com/strahinjastojanovic826-code/quat_sensor"
 
 [dependencies]

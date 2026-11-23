@@ -1,0 +1,12 @@
+[package]
+name = "quat_sensor"
+version = "0.1.0"
+edition = "2024"
+description = "A no_std Rust library for packing and framing sensor readings with 2-bit quaternary logic while separating logic from precision measurements."
+license = "AGPL-3.0-only"
+keywords = ["no-std", "embedded", "sensor", "compression", "bitpacking"]
+categories = ["embedded", "no-std", "compression"]
+authors = ["Strale <strahinjastojanovic826@gmail.com>"]
+repository = "https://github.com/your-username/quat_sensor"
+
+[dependencies]

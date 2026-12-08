@@ -1,5 +1,6 @@
 use crate::quat::Quat;
 
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SensorKind {
@@ -270,5 +271,183 @@ impl<const CAP: usize> PreciseSampleRing<CAP> {
     pub fn clear(&mut self) {
         self.head = 0;
         self.len = 0;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnomalyKind {
+    NonFiniteValue,
+    SuddenSpike,
+    RapidTrend,
+    StuckSensor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnomalyDetector {
+    pub kind: SensorKind,
+    pub max_step_delta: f32,
+    pub max_rate_per_sec: f32,
+    pub stuck_epsilon: f32,
+    pub stuck_samples_limit: u16,
+    last_value: Option<f32>,
+    last_timestamp_ms: Option<u32>,
+    unchanged_count: u16,
+}
+
+impl AnomalyDetector {
+    pub const fn new(
+        kind: SensorKind,
+        max_step_delta: f32,
+        max_rate_per_sec: f32,
+        stuck_epsilon: f32,
+        stuck_samples_limit: u16,
+    ) -> Self {
+        Self {
+            kind,
+            max_step_delta,
+            max_rate_per_sec,
+            stuck_epsilon,
+            stuck_samples_limit,
+            last_value: None,
+            last_timestamp_ms: None,
+            unchanged_count: 0,
+        }
+    }
+
+    /// Evaluates a reading at `timestamp_ms` and returns detected anomalies (up to 3 flags in a small array).
+    /// Also returns computed rate of change (`units/sec`) when a previous timestamp is available.
+    pub fn observe(
+        &mut self,
+        reading: PreciseReading,
+        timestamp_ms: u32,
+        flags_out: &mut [AnomalyKind; 3],
+    ) -> (usize, Option<f32>) {
+        let mut count = 0usize;
+
+        if reading.kind != self.kind {
+            return (0, None);
+        }
+
+        if !reading.value.is_finite() {
+            flags_out[count] = AnomalyKind::NonFiniteValue;
+            return (1, None);
+        }
+
+        let mut rate_per_sec: Option<f32> = None;
+
+        if let (Some(prev_val), Some(prev_ts)) = (self.last_value, self.last_timestamp_ms) {
+            let delta = reading.value - prev_val;
+            let abs_delta = if delta < 0.0 { -delta } else { delta };
+
+            if abs_delta <= self.stuck_epsilon {
+                self.unchanged_count = self.unchanged_count.saturating_add(1);
+                if self.stuck_samples_limit > 0 && self.unchanged_count >= self.stuck_samples_limit {
+                    flags_out[count] = AnomalyKind::StuckSensor;
+                    count += 1;
+                }
+            } else {
+                self.unchanged_count = 0;
+            }
+
+            if self.max_step_delta > 0.0 && abs_delta > self.max_step_delta && count < 3 {
+                flags_out[count] = AnomalyKind::SuddenSpike;
+                count += 1;
+            }
+
+            let dt_ms = timestamp_ms.wrapping_sub(prev_ts);
+            if dt_ms > 0 {
+                let dt_sec = (dt_ms as f32) / 1000.0;
+                let rate = delta / dt_sec;
+                rate_per_sec = Some(rate);
+
+                let abs_rate = if rate < 0.0 { -rate } else { rate };
+                if self.max_rate_per_sec > 0.0 && abs_rate > self.max_rate_per_sec && count < 3 {
+                    flags_out[count] = AnomalyKind::RapidTrend;
+                    count += 1;
+                }
+            }
+        }
+
+        self.last_value = Some(reading.value);
+        self.last_timestamp_ms = Some(timestamp_ms);
+
+        (count, rate_per_sec)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemAlertLevel {
+    Normal,
+    Elevated,
+    Warning,
+    Critical,
+}
+
+/// Combined multi-sensor state logic over quaternary band states (`Q00..Q11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CombinedSystemState {
+    pub temperature_quat: Quat,
+    pub pressure_quat: Quat,
+    pub vibration_quat: Quat,
+}
+
+impl CombinedSystemState {
+    pub const fn new() -> Self {
+        Self {
+            temperature_quat: Quat::Q00,
+            pressure_quat: Quat::Q00,
+            vibration_quat: Quat::Q00,
+        }
+    }
+
+    pub fn update_reading(&mut self, reading: PreciseReading, thresholds: &crate::reading::SensorThresholds) {
+        match reading.kind {
+            SensorKind::Temperature => {
+                self.temperature_quat = thresholds.temperature.classify(reading.value);
+            }
+            SensorKind::Pressure => {
+                self.pressure_quat = thresholds.pressure.classify(reading.value);
+            }
+            SensorKind::Vibration => {
+                self.vibration_quat = thresholds.vibration.classify(reading.value);
+            }
+        }
+    }
+
+    /// Evaluates combined risk across temperature, pressure, and vibration quaternary states:
+    /// - `Critical`: any sensor is `Q11`, OR both temperature and vibration are at least `Q10`,
+    ///   OR pressure is `Q10` while temperature or vibration is `Q10`.
+    /// - `Warning`: any sensor is `Q10`, OR at least two sensors are `Q01`.
+    /// - `Elevated`: exactly one sensor is `Q01` (others `Q00`).
+    /// - `Normal`: all sensors are `Q00`.
+    pub fn alert_level(&self) -> SystemAlertLevel {
+        let t = self.temperature_quat.as_bits() & 0b11;
+        let p = self.pressure_quat.as_bits() & 0b11;
+        let v = self.vibration_quat.as_bits() & 0b11;
+
+        if t == 3 || p == 3 || v == 3 {
+            return SystemAlertLevel::Critical;
+        }
+        if (t >= 2 && v >= 2) || (p >= 2 && (t >= 2 || v >= 2)) {
+            return SystemAlertLevel::Critical;
+        }
+        if t >= 2 || p >= 2 || v >= 2 {
+            return SystemAlertLevel::Warning;
+        }
+
+        let q01_count = (t == 1) as u8 + (p == 1) as u8 + (v == 1) as u8;
+        if q01_count >= 2 {
+            SystemAlertLevel::Warning
+        } else if q01_count == 1 {
+            SystemAlertLevel::Elevated
+        } else {
+            SystemAlertLevel::Normal
+        }
+    }
+}
+
+impl Default for CombinedSystemState {
+    fn default() -> Self {
+        Self::new()
     }
 }
